@@ -1,10 +1,9 @@
 import asyncio
-import logging
-from typing import Any, Dict, Optional
+from typing import Any, Optional
 
 import aiomqtt
 import structlog
-from prometheus_client import Counter, Histogram
+from prometheus_client import Counter
 
 from app.core.config import settings
 
@@ -46,32 +45,58 @@ class MQTTClient:
         self.client: Optional[aiomqtt.Client] = None
         self._running = False
         self._connected = False
+        self._connection_lock = asyncio.Lock()
 
     @property
     def is_connected(self) -> bool:
-        return self._connected
+        return self._connected and self.client is not None
 
-    async def connect(self):
+    async def _open_client(self) -> None:
+        client = aiomqtt.Client(
+            hostname=self.hostname,
+            port=self.port,
+            username=self.username,
+            password=self.password,
+            identifier=self.client_id,
+        )
+        await client.__aenter__()
+        self.client = client
+        self._connected = True
+
+    async def _close_client(self) -> None:
+        client = self.client
+        self.client = None
+        self._connected = False
+
+        if client:
+            try:
+                await client.__aexit__(None, None, None)
+            except Exception as e:
+                logger.warning(
+                    "mqtt_disconnect_error", client_id=self.client_id, error=str(e)
+                )
+
+    async def connect(self, retry_forever: bool = True):
         """Establishes connection with exponential backoff."""
         self._running = True
         attempt = 0
         while self._running:
             try:
-                self.client = aiomqtt.Client(
-                    hostname=self.hostname,
-                    port=self.port,
-                    username=self.username,
-                    password=self.password,
-                    identifier=self.client_id,
-                )
-                await self.client.__aenter__()
-                self._connected = True
-                logger.info("mqtt_connected", client_id=self.client_id)
-                attempt = 0
-                break
+                async with self._connection_lock:
+                    if self.is_connected:
+                        return
+
+                    await self._open_client()
+                    logger.info("mqtt_connected", client_id=self.client_id)
+                    return
             except aiomqtt.MqttError as e:
                 self._connected = False
                 attempt += 1
+                if not retry_forever:
+                    raise ConnectionError(
+                        f"Failed to connect to MQTT broker: {e}"
+                    ) from e
+
                 delay = min(2**attempt, 60)
                 logger.warning(
                     "mqtt_connection_failed_retrying",
@@ -86,17 +111,38 @@ class MQTTClient:
         self, topic: str, payload: str, qos: int = 0, retain: bool = False
     ):
         """Publishes a message to the specified topic."""
-        if not self.client or not self.is_connected:
-            MQTT_PUBLISH_ERRORS_TOTAL.inc()
-            raise ConnectionError("MQTT client is not connected")
+        if not self.is_connected:
+            await self.connect(retry_forever=False)
 
-        try:
-            await self.client.publish(topic, payload, qos=qos, retain=retain)
-            MQTT_MESSAGES_SENT_TOTAL.inc()
-        except Exception as e:
-            MQTT_PUBLISH_ERRORS_TOTAL.inc()
-            logger.error("mqtt_publish_error", topic=topic, error=str(e))
-            raise e
+        for attempt in range(2):
+            client = self.client
+            if not client or not self.is_connected:
+                MQTT_PUBLISH_ERRORS_TOTAL.inc()
+                raise ConnectionError("MQTT client is not connected")
+
+            try:
+                await client.publish(topic, payload, qos=qos, retain=retain)
+                MQTT_MESSAGES_SENT_TOTAL.inc()
+                return
+            except Exception as e:
+                MQTT_PUBLISH_ERRORS_TOTAL.inc()
+                logger.warning(
+                    "mqtt_publish_error",
+                    topic=topic,
+                    error=str(e),
+                    attempt=attempt + 1,
+                )
+
+                async with self._connection_lock:
+                    if self.client is client:
+                        await self._close_client()
+
+                if attempt == 0:
+                    await self.connect(retry_forever=False)
+                    continue
+
+                logger.error("mqtt_publish_failed", topic=topic, error=str(e))
+                raise
 
     async def subscribe(self, topic: str, callback: Any, qos: int = 0):
         """Subscribes to a topic and triggers the callback on message."""
@@ -126,10 +172,10 @@ class MQTTClient:
 
     async def disconnect(self):
         """Closes the connection."""
-        if self.client:
-            await self.client.__aexit__(None, None, None)
-            self._connected = False
-            logger.info("mqtt_disconnected", client_id=self.client_id)
+        async with self._connection_lock:
+            if self.client:
+                await self._close_client()
+                logger.info("mqtt_disconnected", client_id=self.client_id)
 
     async def __aenter__(self):
         self._running = True
